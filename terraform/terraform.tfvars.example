@@ -1,0 +1,24 @@
+# Example Terraform Variables File
+# Copy this to terraform.tfvars and update with your values
+# IMPORTANT: Do NOT commit terraform.tfvars to git (it contains sensitive data)
+
+# Project Configuration
+project_name = "sec-llm-infra"
+aws_region   = "us-east-1"
+
+# Instance Configuration  
+instance_type = "t3.medium"
+
+# SSH Configuration
+# Generate your SSH key: ssh-keygen -t rsa -b 4096 -f ~/.ssh/defectdojo_key
+ssh_public_key = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQ... your-key-here"
+
+# Security Configuration
+# Replace with your actual IP address for security
+# Get your IP: curl -s https://checkip.amazonaws.com/
+ssh_allowed_cidrs = ["YOUR.IP.ADDRESS.HERE/32"]
+web_allowed_cidrs = ["YOUR.IP.ADDRESS.HERE/32"]
+
+# Optional: If you want to allow broader access (NOT recommended for production)
+# ssh_allowed_cidrs = ["0.0.0.0/0"]
+# web_allowed_cidrs = ["0.0.0.0/0"]

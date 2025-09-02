@@ -1,0 +1,209 @@
+name: "Terraform Infrastructure Deploy"
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Terraform Action"
+        required: true
+        default: "plan"
+        type: choice
+        options:
+          - "plan"
+          - "apply"
+          - "destroy"
+
+      auto_approve:
+        description: "Auto approve (skip manual approval for apply/destroy)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  id-token: write # Required for AWS OIDC
+  contents: read # Required for checkout
+  pull-requests: write # Required for PR comments
+  issues: write # Required for issue comments
+
+env:
+  AWS_REGION: "us-east-1"
+  TF_VAR_project_name: "sec-llm-infra"
+
+jobs:
+  terraform:
+    name: "Terraform ${{ inputs.action }}"
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: ./terraform
+
+    steps:
+      - name: "Checkout Repository"
+        uses: actions/checkout@v4
+
+      - name: "Configure AWS Credentials"
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: GitHubActions-TerraformDeploy
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: false
+
+      - name: "Setup Terraform"
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: "Terraform Format Check"
+        id: fmt
+        run: terraform fmt -check -recursive
+        continue-on-error: true
+
+      - name: "Terraform Init"
+        id: init
+        run: |
+          terraform init \
+            -backend-config="bucket=sec-llm-infra-terraform-state" \
+            -backend-config="key=terraform.tfstate" \
+            -backend-config="region=us-east-1" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      - name: "Terraform Validate"
+        id: validate
+        run: terraform validate -no-color
+
+      - name: "Terraform Plan"
+        id: plan
+        run: |
+          if [ "${{ inputs.action }}" == "destroy" ]; then
+            terraform plan -destroy -no-color -input=false \
+              -var="aws_region=${{ env.AWS_REGION }}" \
+              -var="ssh_public_key=${{ secrets.SSH_PUBLIC_KEY }}" \
+              -var="ssh_allowed_cidrs=[\"${{ secrets.ALLOWED_IP_CIDR }}\"]" \
+              -var="web_allowed_cidrs=[\"${{ secrets.ALLOWED_IP_CIDR }}\"]" \
+              -out=tfplan
+          else
+            terraform plan -no-color -input=false \
+              -var="aws_region=${{ env.AWS_REGION }}" \
+              -var="ssh_public_key=${{ secrets.SSH_PUBLIC_KEY }}" \
+              -var="ssh_allowed_cidrs=[\"${{ secrets.ALLOWED_IP_CIDR }}\"]" \
+              -var="web_allowed_cidrs=[\"${{ secrets.ALLOWED_IP_CIDR }}\"]" \
+              -out=tfplan
+          fi
+        continue-on-error: false
+
+      - name: "Comment Plan on PR/Issue"
+        uses: actions/github-script@v7
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          PLAN: "${{ steps.plan.outputs.stdout }}"
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const output = `
+            ### Terraform ${{ inputs.action }} Results 🚀
+
+            #### Terraform Format and Style 🖌: \`${{ steps.fmt.outcome }}\`
+            #### Terraform Initialization ⚙️: \`${{ steps.init.outcome }}\`
+            #### Terraform Validation 🤖: \`${{ steps.validate.outcome }}\`
+            #### Terraform Plan 📖: \`${{ steps.plan.outcome }}\`
+
+            <details><summary>Show Plan</summary>
+
+            \`\`\`terraform
+            ${process.env.PLAN}
+            \`\`\`
+
+            </details>
+
+            **Action**: ${{ inputs.action }}
+            **Auto Approve**: ${{ inputs.auto_approve }}
+
+            *Pusher: @${{ github.actor }}, Action: \`${{ github.event_name }}\`*
+            `;
+
+            // If this is triggered manually, create an issue comment
+            github.rest.repos.createCommitComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              commit_sha: context.sha,
+              body: output
+            });
+
+      - name: "Manual Approval for Apply/Destroy"
+        if: |
+          (inputs.action == 'apply' || inputs.action == 'destroy') && 
+          inputs.auto_approve == false
+        uses: trstringer/manual-approval@v1
+        with:
+          secret: ${{ secrets.GITHUB_TOKEN }}
+          approvers: ${{ github.actor }}
+          minimum-approvals: 1
+          issue-title: "🚨 Manual approval required for Terraform ${{ inputs.action }}"
+          issue-body: |
+            ## ⚠️ Terraform ${{ inputs.action }} requires manual approval
+
+            **Action**: `${{ inputs.action }}`
+            **Triggered by**: @${{ github.actor }}
+
+            ### Plan Summary
+            Please review the Terraform plan above before approving.
+
+            **To approve**: Comment `approved`, `approve`, `lgtm`, or `yes`
+            **To deny**: Comment `denied`, `deny`, `no`, or close this issue
+
+            ⏱️ **Timeout**: This approval will timeout in 30 minutes
+          exclude-workflow-initiator-as-approver: false
+
+      - name: "Terraform Apply"
+        id: apply
+        if: |
+          inputs.action == 'apply' && 
+          steps.plan.outcome == 'success'
+        run: |
+          terraform apply -auto-approve -input=false tfplan
+        continue-on-error: false
+
+      - name: "Terraform Destroy"
+        id: destroy
+        if: |
+          inputs.action == 'destroy' && 
+          steps.plan.outcome == 'success'
+        run: |
+          terraform apply -auto-approve -input=false tfplan
+        continue-on-error: false
+
+      - name: "Terraform Output"
+        id: output
+        if: inputs.action == 'apply' && steps.apply.outcome == 'success'
+        run: |
+          echo "## Terraform Outputs" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          terraform output >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+      - name: "Upload Terraform Plan Artifact"
+        uses: actions/upload-artifact@v4
+        if: steps.plan.outcome == 'success'
+        with:
+          name: terraform-plan-${{ github.run_number }}
+          path: |
+            terraform/tfplan
+            terraform/.terraform.lock.hcl
+          retention-days: 30
+
+      - name: "Clean up on failure"
+        if: failure()
+        run: |
+          echo "🚨 Workflow failed. Cleaning up..."
+          rm -f tfplan
+          echo "::error::Terraform ${{ inputs.action }} failed. Check the logs above."
+
+      - name: "Success Notification"
+        if: success()
+        run: |
+          echo "✅ Terraform ${{ inputs.action }} completed successfully!" >> $GITHUB_STEP_SUMMARY
+          echo "**Action**: ${{ inputs.action }}" >> $GITHUB_STEP_SUMMARY
